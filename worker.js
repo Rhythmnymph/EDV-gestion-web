@@ -1,0 +1,40 @@
+const enc=new TextEncoder();
+const hash=async s=>Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",enc.encode(s))),b=>b.toString(16).padStart(2,"0")).join("");
+const equal=(a,b)=>{if(typeof a!=="string"||typeof b!=="string"||a.length!==b.length)return false;let d=0;for(let i=0;i<a.length;i++)d|=a.charCodeAt(i)^b.charCodeAt(i);return d===0;};
+const statuses=["pending","progress","done"],priorities=["low","normal","high"],labels={pending:"Pendiente",progress:"En proceso",done:"Completada"};
+const now=()=>Math.floor(Date.now()/1000);
+const stmt=(env,sql,...args)=>env.DB.prepare(sql).bind(...args);
+async function telegram(env,method,data){if(!env.BOT_TOKEN)return;const r=await fetch("https://api.telegram.org/bot"+env.BOT_TOKEN+"/"+method,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});if(!r.ok)throw Error("Telegram HTTP "+r.status);}
+function notify(ctx,env,chat,text,buttons){if(!chat||!env.BOT_TOKEN)return;ctx.waitUntil(telegram(env,"sendMessage",{chat_id:chat,text:text.slice(0,4000),...(buttons?{reply_markup:{inline_keyboard:buttons}}:{})}).catch(e=>console.error("Telegram notification failed",e.message)));}
+function taskButtons(env,id){return [[{text:"Abrir aplicación",url:env.APP_URL}],[{text:"En proceso",callback_data:"progress:"+id},{text:"Completada",callback_data:"done:"+id}]];}
+async function changeStatus(env,ctx,id,status){const result=await stmt(env,"UPDATE tasks SET status=? WHERE id=? AND status<>?",status,id,status).run();if(result.meta.changes){const t=await stmt(env,"SELECT title FROM tasks WHERE id=?",id).first();notify(ctx,env,env.DIEGO_CHAT_ID,"Solicitud #"+id+" · "+t.title+"\nEstado: "+labels[status],[[{text:"Abrir aplicación",url:env.APP_URL}]]);}return result.meta.changes;}
+async function webhook(req,env,ctx){if(!env.BOT_TOKEN||!env.WEBHOOK_SECRET||!equal(req.headers.get("X-Telegram-Bot-Api-Secret-Token"),env.WEBHOOK_SECRET))return new Response("Forbidden",{status:403});const u=await req.json();const c=u.callback_query;if(c){let message="Acción no autorizada";const m=/^(progress|done):(\d+)$/.exec(c.data||"");if(m&&String(c.from?.id)===String(env.ADAY_CHAT_ID)&&String(c.message?.chat?.id)===String(env.ADAY_CHAT_ID)){const changed=await changeStatus(env,ctx,Number(m[2]),m[1]);message=changed?"Estado actualizado":"Sin cambios";}await telegram(env,"answerCallbackQuery",{callback_query_id:c.id,text:message});}else if(u.message?.chat?.type==="private"){const id=String(u.message.chat.id);if([String(env.ADAY_CHAT_ID),String(env.DIEGO_CHAT_ID)].includes(id)&&u.message.text==="/start")notify(ctx,env,id,"Bot de gestión web conectado.",[[{text:"Abrir aplicación",url:env.APP_URL}]]);}return new Response("OK");}
+export default {async fetch(req,env,ctx){
+const path=new URL(req.url).pathname.replace(/\/$/,"")||"/",method=req.method;
+if(path==="/telegram"&&method==="POST"){try{return await webhook(req,env,ctx);}catch(e){console.error(e.message);return new Response("Error",{status:500});}}
+const origin=req.headers.get("Origin"),allowed=env.APP_ORIGIN;const headers={"Content-Type":"application/json; charset=utf-8","Cache-Control":"no-store","Vary":"Origin","Access-Control-Allow-Methods":"GET,POST,PATCH,DELETE,OPTIONS","Access-Control-Allow-Headers":"Content-Type,Authorization",...(origin===allowed?{"Access-Control-Allow-Origin":allowed}:{})};
+const out=(data,status=200)=>new Response(JSON.stringify(data),{status,headers});const fail=(error,status=400)=>out({error},status);
+if(origin&&origin!==allowed)return fail("Origen no permitido",403);
+if(method==="OPTIONS")return new Response(null,{status:204,headers});
+try{
+if(path==="/health"&&method==="GET"){await env.DB.prepare("SELECT 1 FROM tasks LIMIT 1").all();return out({ok:true});}
+if(path==="/login"&&method==="POST"){
+const b=await req.json();if(!["aday","diego"].includes(b.role)||typeof b.pin!=="string"||!/^[0-9]{6,12}$/.test(b.pin))return fail("Credenciales incorrectas",401);
+const key=await hash("login:"+b.role+":"+(req.headers.get("CF-Connecting-IP")||"unknown"));const t=now();
+const attempt=await stmt(env,"INSERT INTO login_attempts(bucket,count,expires) VALUES(?,1,?) ON CONFLICT(bucket) DO UPDATE SET count=CASE WHEN expires<=? THEN 1 ELSE count+1 END, expires=CASE WHEN expires<=? THEN ? ELSE expires END RETURNING count",key,t+900,t,t,t+900).first();
+if(attempt.count>8)return fail("Demasiados intentos. Prueba en 15 minutos.",429);
+const secret=b.role==="aday"?env.ADAY_PIN:env.DIEGO_PIN;if(!secret||!equal(await hash(b.pin),await hash(secret)))return fail("Credenciales incorrectas",401);
+await stmt(env,"DELETE FROM login_attempts WHERE bucket=? OR expires<=?",key,t).run();await stmt(env,"DELETE FROM sessions WHERE expires<=?",t).run();
+const token=crypto.randomUUID()+crypto.randomUUID();await stmt(env,"INSERT INTO sessions VALUES(?,?,?)",await hash(token),b.role,t+30*86400).run();return out({token,role:b.role});}
+const auth=req.headers.get("Authorization")||"";if(!/^Bearer [a-f0-9-]{72}$/.test(auth))return fail("Inicia sesión",401);const digest=await hash(auth.slice(7));const session=await stmt(env,"SELECT role FROM sessions WHERE token_hash=? AND expires>?",digest,now()).first();if(!session)return fail("Sesión caducada",401);const role=session.role;
+if(path==="/logout"&&method==="POST"){await stmt(env,"DELETE FROM sessions WHERE token_hash=?",digest).run();return out({ok:true});}
+if(path==="/tasks"&&method==="GET"){const [a,b]=await env.DB.batch([env.DB.prepare("SELECT * FROM tasks ORDER BY id DESC"),env.DB.prepare("SELECT * FROM comments ORDER BY id")]);const groups=new Map();for(const c of b.results){if(!groups.has(c.task_id))groups.set(c.task_id,[]);groups.get(c.task_id).push(c);}return out({role,tasks:a.results.map(t=>({...t,comments:groups.get(t.id)||[]}))});}
+function fields(b){const f={};for(const [k,max] of [["page",120],["title",160],["description",6000]]){if(typeof b[k]!=="string"||!b[k].trim()||b[k].trim().length>max)throw Error("INVALID_FIELDS");f[k]=b[k].trim();}if(!priorities.includes(b.priority))throw Error("INVALID_FIELDS");f.priority=b.priority;return f;}
+if(path==="/tasks"&&method==="POST"){const f=fields(await req.json());const t=await stmt(env,"INSERT INTO tasks(page,title,description,priority) VALUES(?,?,?,?) RETURNING id",f.page,f.title,f.description,f.priority).first();if(role==="diego")notify(ctx,env,env.ADAY_CHAT_ID,"Nueva solicitud #"+t.id+" · Diego\n"+f.page+"\n"+f.title+"\nPrioridad: "+f.priority+"\n\n"+f.description,taskButtons(env,t.id));return out({id:t.id},201);}
+const m=/^\/tasks\/(\d+)(\/comments)?$/.exec(path);if(!m)return fail("No encontrado",404);const id=Number(m[1]);const task=await stmt(env,"SELECT * FROM tasks WHERE id=?",id).first();if(!task)return fail("Solicitud no encontrada",404);
+if(m[2]&&method==="POST"){const b=await req.json();if(typeof b.body!=="string"||!b.body.trim()||b.body.trim().length>2000)return fail("Comentario inválido");await stmt(env,"INSERT INTO comments(task_id,author,body) VALUES(?,?,?)",id,role==="aday"?"Aday":"Diego",b.body.trim()).run();return out({ok:true},201);}
+if(!m[2]&&method==="PATCH"){const b=await req.json();if(Object.hasOwn(b,"status")){if(role!=="aday")return fail("Sin permiso",403);if(!statuses.includes(b.status))return fail("Estado inválido");await changeStatus(env,ctx,id,b.status);}else{if(role!=="aday"&&task.status!=="pending")return fail("Solo puedes editar solicitudes pendientes",403);const f=fields(b);await stmt(env,"UPDATE tasks SET page=?,title=?,description=?,priority=? WHERE id=? AND (?='aday' OR status='pending')",f.page,f.title,f.description,f.priority,id,role).run();}return out({ok:true});}
+if(!m[2]&&method==="DELETE"){if(role!=="aday")return fail("Sin permiso",403);await env.DB.batch([stmt(env,"DELETE FROM comments WHERE task_id=?",id),stmt(env,"DELETE FROM tasks WHERE id=?",id)]);return out({ok:true});}
+return fail("No encontrado",404);
+}catch(e){if(e.message==="INVALID_FIELDS"||e instanceof SyntaxError)return fail("Datos inválidos");console.error("EDV API error",e.message);return fail("Error interno. Inténtalo más tarde.",500);}
+}};
