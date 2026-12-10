@@ -1,2 +1,1 @@
-// Set the deployed Worker URL here, without trailing slash.
-window.EDV_API = "";
+window.EDV_API = "https://edv-gestion-web.adaylorenzo01.workers.dev";
